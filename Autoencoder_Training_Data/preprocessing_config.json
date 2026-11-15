@@ -1,0 +1,15 @@
+{
+  "dataset": "UR-FALL",
+  "pose_model": "YOLO Pose",
+  "skeleton_format": "OpenPose-18",
+  "feature_extractor": "Pre-trained ST-GCN",
+  "feature_dimension": 256,
+  "window_size": 60,
+  "stride": 15,
+  "normalization": "Train-only Z-score",
+  "std_epsilon": 1e-06,
+  "training_data": "ADL only",
+  "label_column": "any_event_label",
+  "label_status": "provisional_depth_frame_index",
+  "split_seed": 42
+}
