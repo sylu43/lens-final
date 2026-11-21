@@ -80,9 +80,12 @@ def temporal_histories(
     metadata: list[dict[str, str]],
     history_length: int,
     stride: int,
+    history_policy: str = "repeat",
 ) -> tuple[np.ndarray, np.ndarray, list[dict[str, str]]]:
     if history_length < 2 or stride <= 0:
         raise ValueError("history length must be at least 2 and stride must be positive")
+    if history_policy not in ("repeat", "complete"):
+        raise ValueError("history policy must be repeat or complete")
     if features.ndim != 2 or len(features) != len(labels) or len(features) != len(metadata):
         raise ValueError("features, labels and metadata must have matching rows")
     groups: dict[str, list[int]] = {}
@@ -98,23 +101,31 @@ def temporal_histories(
             raise ValueError(f"duplicate window index in sequence {sequence_id}")
         if len({metadata[i]["sequence_label"] for i in indices}) != 1:
             raise ValueError(f"inconsistent sequence label in sequence {sequence_id}")
-        for end in range(history_length - 1, len(indices)):
-            history = indices[end - history_length + 1 : end + 1]
-            rows = [metadata[i] for i in history]
-            if not all(
-                int(b["window_index"]) == int(a["window_index"]) + 1
-                and int(b["start_frame"]) - int(a["start_frame"]) == stride
-                and int(b["end_frame"]) - int(a["end_frame"]) == stride
-                for a, b in zip(rows, rows[1:])
-            ):
+        segment: list[int] = []
+        for index in indices:
+            row = metadata[index]
+            if segment:
+                previous = metadata[segment[-1]]
+                if (
+                    int(row["window_index"]) != int(previous["window_index"]) + 1
+                    or int(row["start_frame"]) - int(previous["start_frame"]) != stride
+                    or int(row["end_frame"]) - int(previous["end_frame"]) != stride
+                ):
+                    segment = []
+            segment.append(index)
+            history = segment[-history_length:]
+            padding = history_length - len(history)
+            if padding and history_policy == "complete":
                 continue
-            histories.append(features[history].T)
-            targets.append(labels[history[-1]])
+            histories.append(features[[history[0]] * padding + history].T)
+            targets.append(labels[index])
+            first = metadata[history[0]]
             target_metadata.append({
-                **rows[-1],
-                "context_start_frame": rows[0]["start_frame"],
-                "context_start_window_index": rows[0]["window_index"],
+                **row,
+                "context_start_frame": first["start_frame"],
+                "context_start_window_index": first["window_index"],
                 "context_window_count": str(history_length),
+                "context_padding_windows": str(padding),
             })
     if not histories:
         raise ValueError("split contains no complete temporal histories")
@@ -132,6 +143,7 @@ def temporal_coverage(
         "scored_windows": len(targets),
         "input_positive_windows": int(np.sum(labels == 1)),
         "scored_positive_windows": int(np.sum(targets == 1)),
+        "padded_windows": sum(int(row["context_padding_windows"]) > 0 for row in target_metadata),
         "input_sequences": len({row["sequence_id"] for row in metadata}),
         "scored_sequences": len({row["sequence_id"] for row in target_metadata}),
     }
@@ -195,6 +207,7 @@ def evaluate(
         "false_positive": fp,
         "true_negative": tn,
         "false_negative": fn,
+        "accuracy": (tp + tn) / len(labels),
         "precision": tp / (tp + fp) if tp + fp else None,
         "recall": tp / (tp + fn) if tp + fn else None,
         "f1": 2 * tp / (2 * tp + fp + fn) if 2 * tp + fp + fn else None,
@@ -221,6 +234,7 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--model", choices=("dense", "temporal"), default="dense")
     parser.add_argument("--history-length", type=positive_int, default=6)
+    parser.add_argument("--history-policy", choices=("repeat", "complete"), default="repeat")
     parser.add_argument("--epochs", type=positive_int, default=200)
     parser.add_argument("--patience", type=positive_int, default=20)
     parser.add_argument("--batch-size", type=positive_int, default=32)
@@ -240,7 +254,7 @@ def main() -> None:
     if args.model == "temporal" and args.history_length < 2:
         parser.error("--history-length must be at least 2 for the temporal model")
     if args.output_dir is None:
-        args.output_dir = Path("temporal_autoencoder_output" if args.model == "temporal" else "autoencoder_output")
+        args.output_dir = Path("temporal_autoencoder_full" if args.model == "temporal" else "autoencoder_output")
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -267,7 +281,7 @@ def main() -> None:
             ("val", val_x, val_y, val_meta),
         ):
             histories, targets, target_meta = temporal_histories(
-                features, labels, metadata, args.history_length, stride
+                features, labels, metadata, args.history_length, stride, args.history_policy
             )
             coverage[split] = temporal_coverage(labels, metadata, targets, target_meta)
             if split == "train":
@@ -331,6 +345,8 @@ def main() -> None:
         "model_type": args.model,
         "validation": evaluate(model, val_x, val_y, val_meta, threshold, args.output_dir, "val"),
     }
+    if args.model == "temporal":
+        results["train"] = evaluate(model, train_x, train_y, train_meta, threshold, args.output_dir, "train")
     if args.evaluate_test:
         test_x, test_y, test_meta = load_split(args.data_dir, "test")
         if test_x.shape[1] != train_x.shape[1]:
@@ -341,12 +357,13 @@ def main() -> None:
             if stride is None:
                 raise RuntimeError("temporal stride was not loaded")
             histories, targets, target_meta = temporal_histories(
-                test_x, test_y, test_meta, args.history_length, stride
+                test_x, test_y, test_meta, args.history_length, stride, args.history_policy
             )
             coverage["test"] = temporal_coverage(test_y, test_meta, targets, target_meta)
             test_x, test_y, test_meta = histories, targets, target_meta
         results["test"] = evaluate(model, test_x, test_y, test_meta, threshold, args.output_dir, "test")
     if args.model == "temporal":
+        results["history_policy"] = args.history_policy
         results["temporal_coverage"] = coverage
     torch.save(
         {
@@ -355,6 +372,7 @@ def main() -> None:
             "latent_dim": args.latent_dim,
             "model_type": args.model,
             "history_length": args.history_length if args.model == "temporal" else None,
+            "history_policy": args.history_policy if args.model == "temporal" else None,
             "stride": stride,
             "threshold": threshold,
             "threshold_method": args.threshold_method,

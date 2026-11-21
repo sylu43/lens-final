@@ -78,7 +78,7 @@ class AutoencoderTests(unittest.TestCase):
         ]
         features = np.arange(16, dtype=np.float32).reshape(8, 2)
         labels = np.array([0, 0, 0, 0, 0, 1, 0, 0])
-        histories, targets, rows = temporal_histories(features, labels, metadata, 4, 15)
+        histories, targets, rows = temporal_histories(features, labels, metadata, 4, 15, "complete")
         self.assertEqual(histories.shape, (1, 2, 4))
         np.testing.assert_array_equal(histories[0], features[[2, 0, 3, 5]].T)
         np.testing.assert_array_equal(targets, [1])
@@ -102,7 +102,27 @@ class AutoencoderTests(unittest.TestCase):
             temporal_histories(features, labels, [row, row], 2, 15)
         other = {**row, "window_index": "2", "start_frame": "31", "end_frame": "90"}
         with self.assertRaisesRegex(ValueError, "no complete temporal histories"):
-            temporal_histories(features, labels, [row, other], 2, 15)
+            temporal_histories(features, labels, [row, other], 2, 15, "complete")
+
+    def test_repeat_history_covers_starts_gaps_and_short_sequences(self):
+        def row(seq, index, start):
+            return {"sequence_id": seq, "sequence_label": "0", "window_index": str(index),
+                    "start_frame": str(start), "end_frame": str(start + 59)}
+        metadata = [row("a", 0, 1), row("b", 0, 1), row("a", 1, 16),
+                    row("a", 2, 37), row("a", 3, 52)]
+        features = np.arange(5, dtype=np.float32).reshape(5, 1)
+        labels = np.array([0, 1, 1, 0, 1])
+        histories, targets, rows = temporal_histories(features, labels, metadata, 4, 15)
+        self.assertEqual(len(histories), len(features))
+        by_window = {(r["sequence_id"], r["window_index"]): (h[0].tolist(), int(y), r)
+                     for h, y, r in zip(histories, targets, rows)}
+        self.assertEqual(by_window[("a", "0")][0], [0, 0, 0, 0])
+        self.assertEqual(by_window[("a", "1")][0], [0, 0, 0, 2])
+        self.assertEqual(by_window[("a", "2")][0], [3, 3, 3, 3])
+        self.assertEqual(by_window[("a", "3")][0], [3, 3, 3, 4])
+        self.assertEqual(by_window[("b", "0")][0], [1, 1, 1, 1])
+        self.assertEqual(by_window[("a", "3")][1], 1)
+        self.assertEqual(by_window[("a", "3")][2]["context_padding_windows"], "2")
 
 
 if __name__ == "__main__":
