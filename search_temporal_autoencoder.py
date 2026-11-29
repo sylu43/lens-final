@@ -165,7 +165,7 @@ def load_existing(output_dir: Path, data_dir: Path, history_length: int, seed: i
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, default=Path("Autoencoder_Training_Data"))
-    parser.add_argument("--output-dir", type=Path, default=Path("temporal_search_full"))
+    parser.add_argument("--output-dir", type=Path, default=Path("temporal_search_v2"))
     parser.add_argument(
         "--trials", type=positive_int, default=None,
         help="number of new trials; omit to run until interrupted (Ctrl-C), then resume later",

@@ -254,7 +254,7 @@ def main() -> None:
     if args.model == "temporal" and args.history_length < 2:
         parser.error("--history-length must be at least 2 for the temporal model")
     if args.output_dir is None:
-        args.output_dir = Path("temporal_autoencoder_full" if args.model == "temporal" else "autoencoder_output")
+        args.output_dir = Path("temporal_autoencoder_v2" if args.model == "temporal" else "autoencoder_v2")
 
     random.seed(args.seed)
     np.random.seed(args.seed)

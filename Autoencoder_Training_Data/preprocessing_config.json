@@ -1,6 +1,6 @@
 {
   "dataset": "UR-FALL",
-  "pose_model": "YOLO Pose",
+  "pose_model": "YOLO26s + AlphaPose FastPose_DUC",
   "skeleton_format": "OpenPose-18",
   "feature_extractor": "Pre-trained ST-GCN",
   "feature_dimension": 256,
@@ -11,5 +11,11 @@
   "training_data": "ADL only",
   "label_column": "any_event_label",
   "label_status": "provisional_depth_frame_index",
-  "split_seed": 42
+  "split_seed": 42,
+  "version": "V2",
+  "input_centering": "valid XY minus 0.5",
+  "padding": "zero",
+  "std_near_zero_policy": "replace with 1.0",
+  "stgcn_checkpoint_sha256": "12c56ed5535dd28a075e7d04dec96f572f8b1dc87548004761157e15b7d9e12e",
+  "feature_pipeline": "stgcn_centered_valid_xy_zero_pad_v1"
 }

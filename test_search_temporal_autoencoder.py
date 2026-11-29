@@ -56,6 +56,41 @@ class SearchTests(unittest.TestCase):
             self.assertEqual(summary["best"]["validation_accuracy"], expected)
             self.assertEqual(float(row["validation_accuracy"]), expected)
 
+    def test_v2_defaults_train_and_search_without_touching_old_outputs(self):
+        project = Path(__file__).resolve().parent
+        data = project / "Autoencoder_Training_Data"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("autoencoder_output", "temporal_autoencoder_full", "temporal_search_full"):
+                old_output = root / name
+                old_output.mkdir()
+                (old_output / "marker").write_text("old results")
+            for model in ("dense", "temporal"):
+                subprocess.run(
+                    [sys.executable, str(project / "train_autoencoder.py"),
+                     "--data-dir", str(data), "--model", model, "--epochs", "1"],
+                    cwd=root, check=True, stdout=subprocess.DEVNULL,
+                )
+                output = root / ("autoencoder_v2" if model == "dense" else "temporal_autoencoder_v2")
+                metrics = json.loads((output / "metrics.json").read_text())
+                self.assertEqual(metrics["validation"]["windows"], 126)
+                self.assertNotIn("test", metrics)
+                if model == "temporal":
+                    self.assertEqual(metrics["temporal_coverage"]["train"]["scored_windows"], 316)
+                    self.assertEqual(metrics["temporal_coverage"]["val"]["scored_windows"], 126)
+            subprocess.run(
+                [sys.executable, str(project / "search_temporal_autoencoder.py"),
+                 "--data-dir", str(data), "--trials", "1", "--epochs-range", "1", "1",
+                 "--learning-rate-range", "0.001", "0.001", "--batch-size-range", "32", "32",
+                 "--latent-dim-range", "16", "16", "--patience-range", "2", "2"],
+                cwd=root, check=True, stdout=subprocess.DEVNULL,
+            )
+            summary = json.loads((root / "temporal_search_v2" / "summary.json").read_text())
+            self.assertEqual(summary["trials_completed"], 1)
+            self.assertEqual(summary["validation_coverage"]["scored_windows"], 126)
+            for name in ("autoencoder_output", "temporal_autoencoder_full", "temporal_search_full"):
+                self.assertEqual((root / name / "marker").read_text(), "old results")
+
     def test_existing_search_appends_and_preserves_best_and_old_files(self):
         project = Path(__file__).resolve().parent
         with tempfile.TemporaryDirectory() as directory:
