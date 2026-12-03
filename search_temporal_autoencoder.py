@@ -1,4 +1,4 @@
-"""Search temporal autoencoder hyperparameters using validation F1 only."""
+"""Search temporal autoencoder hyperparameters using video-level validation metrics."""
 
 import argparse
 import csv
@@ -11,11 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-import torch
-
-from train_autoencoder import (
-    TemporalAutoencoder, load_split, positive_int, reconstruction_errors, temporal_histories,
-)
+from train_autoencoder import positive_int
 
 
 FIELDS = [
@@ -63,8 +59,20 @@ def configurations(
         yield dict(zip(CONFIG_FIELDS, key))
 
 
+def selection_score_percent(result: dict) -> float:
+    return 100 * ((result["validation_accuracy"] - 0.9) + (result["validation_f1"] - 0.87)) / 2
+
+
 def rank(result: dict) -> tuple[float, float]:
-    return result["validation_f1"], -result["best_validation_adl_mse"]
+    return selection_score_percent(result), -result["best_validation_adl_mse"]
+
+
+def write_summary(output_dir: Path, summary: dict) -> None:
+    temporary = output_dir / "summary.json.tmp"
+    with temporary.open("w", encoding="utf-8") as summary_file:
+        json.dump(summary, summary_file, indent=2, allow_nan=False)
+        summary_file.write("\n")
+    temporary.replace(output_dir / "summary.json")
 
 
 def data_fingerprint(data_dir: Path) -> str:
@@ -81,40 +89,7 @@ def data_fingerprint(data_dir: Path) -> str:
     return digest.hexdigest()
 
 
-def verify_legacy_validation(data_dir: Path, output_dir: Path, best: dict, history_length: int) -> None:
-    """Check that the legacy best checkpoint reproduces its saved validation scores."""
-    trial_dir = output_dir / best["trial_dir"]
-    checkpoint = torch.load(trial_dir / "autoencoder.pt", map_location="cpu", weights_only=True)
-    if (
-        checkpoint["model_type"] != "temporal"
-        or checkpoint.get("history_policy") != "repeat"
-        or checkpoint["history_length"] != history_length
-        or checkpoint["threshold"] != best["threshold"]
-    ):
-        raise ValueError("existing best checkpoint is incompatible with this search")
-    with (data_dir / "preprocessing_config.json").open(encoding="utf-8") as file:
-        stride = json.load(file)["stride"]
-    if stride != checkpoint["stride"]:
-        raise ValueError("existing best checkpoint uses a different preprocessing stride")
-    features, labels, metadata = load_split(data_dir, "val")
-    histories, labels, metadata = temporal_histories(features, labels, metadata, history_length, stride, "repeat")
-    model = TemporalAutoencoder(checkpoint["feature_dim"], checkpoint["latent_dim"])
-    model.load_state_dict(checkpoint["model_state_dict"])
-    scores = reconstruction_errors(model, histories)
-    with (trial_dir / "val_scores.csv").open(newline="", encoding="utf-8") as file:
-        saved = list(csv.DictReader(file))
-    if len(saved) != len(metadata) or any(
-        row["sequence_id"] != meta["sequence_id"]
-        or row["window_index"] != meta["window_index"]
-        or int(row["any_event_label"]) != int(label)
-        or not math.isclose(float(row["reconstruction_error"]), float(score), rel_tol=1e-5, abs_tol=1e-7)
-        for row, meta, label, score in zip(saved, metadata, labels, scores)
-    ):
-        raise ValueError("existing best validation scores do not match the current data")
-    print("Legacy search verified against current validation scores; original training data cannot be verified.", flush=True)
-
-
-def load_existing(output_dir: Path, data_dir: Path, history_length: int, seed: int, fingerprint: str):
+def load_existing(output_dir: Path, history_length: int, seed: int, fingerprint: str):
     results_path = output_dir / "results.csv"
     summary_path = output_dir / "summary.json"
     if not results_path.exists() and not summary_path.exists():
@@ -135,10 +110,12 @@ def load_existing(output_dir: Path, data_dir: Path, history_length: int, seed: i
         summary = json.load(file)
     if not rows:
         raise ValueError("existing search contains no completed trials")
+    if summary.get("evaluation_unit") != "video" or summary.get("video_score_aggregation") != "max":
+        raise ValueError("existing search uses incompatible evaluation; use a new output directory for video-level results")
     if summary["history_length"] != history_length or summary.get("history_policy") != "repeat" or summary["seed"] != seed:
         raise ValueError("existing search uses a different history length, history policy, or seed")
     stored_fingerprint = summary.get("data_fingerprint")
-    if stored_fingerprint is not None and stored_fingerprint != fingerprint:
+    if stored_fingerprint != fingerprint:
         raise ValueError("existing search uses different training or validation data")
     ids = set()
     for row in rows:
@@ -154,24 +131,25 @@ def load_existing(output_dir: Path, data_dir: Path, history_length: int, seed: i
             row[field] = float(row[field]) if row[field] else None
         if not math.isfinite(row["validation_f1"]) or not math.isfinite(row["best_validation_adl_mse"]):
             raise ValueError("existing results contain invalid ranking metrics")
+        if row["validation_accuracy"] is None or not math.isfinite(row["validation_accuracy"]):
+            raise ValueError("existing results contain invalid validation accuracy")
         if not (output_dir / row["trial_dir"] / "autoencoder.pt").is_file():
             raise ValueError(f"existing trial {trial} is missing its checkpoint")
     best = max(rows, key=rank)
-    if stored_fingerprint is None:
-        verify_legacy_validation(data_dir, output_dir, best, history_length)
-    return rows, best, summary["validation_coverage"]
+    return rows, best, summary
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, default=Path("Autoencoder_Training_Data"))
-    parser.add_argument("--output-dir", type=Path, default=Path("temporal_search_v2"))
+    parser.add_argument("--output-dir", type=Path, default=Path("temporal_search_video"))
     parser.add_argument(
         "--trials", type=positive_int, default=None,
         help="number of new trials; omit to run until interrupted (Ctrl-C), then resume later",
     )
     parser.add_argument("--history-length", type=positive_int, default=6)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--rerank-only", action="store_true", help="re-rank completed trials without training")
     parser.add_argument("--epochs-range", type=positive_int, nargs=2, metavar=("MIN", "MAX"), default=[50, 300])
     parser.add_argument("--learning-rate-range", type=positive_float, nargs=2, metavar=("MIN", "MAX"), default=[1e-4, 1e-2])
     parser.add_argument("--batch-size-range", type=positive_int, nargs=2, metavar=("MIN", "MAX"), default=[8, 128])
@@ -204,9 +182,23 @@ def main() -> None:
 
 def run_search(args: argparse.Namespace) -> None:
     fingerprint = data_fingerprint(args.data_dir)
-    rows, best, expected_coverage = load_existing(
-        args.output_dir, args.data_dir, args.history_length, args.seed, fingerprint
+    rows, best, existing_summary = load_existing(
+        args.output_dir, args.history_length, args.seed, fingerprint
     )
+    expected_coverage = existing_summary["validation_coverage"] if existing_summary is not None else None
+    if best is not None and existing_summary is not None:
+        existing_summary["selection_score_formula"] = "100 * ((accuracy - 0.9) + (f1 - 0.87)) / 2"
+        existing_summary["best"] = {**best, "selection_score_percent": selection_score_percent(best)}
+        write_summary(args.output_dir, existing_summary)
+    if args.rerank_only:
+        if best is None:
+            raise ValueError("no completed trials to re-rank")
+        print(
+            f"Best trial {best['trial']}: score={selection_score_percent(best):.4f}%, "
+            f"F1={best['validation_f1']:.4f}, accuracy={best['validation_accuracy']:.4f}",
+            flush=True,
+        )
+        return
     excluded = {tuple(row[field] for field in CONFIG_FIELDS) for row in rows}
     ranges = {
         name: tuple(getattr(args, f"{name}_range"))
@@ -255,7 +247,12 @@ def run_search(args: argparse.Namespace) -> None:
                 raise RuntimeError(f"trial {trial} failed with exit code {process.returncode}; see {log_path}")
             with (trial_dir / "metrics.json").open(encoding="utf-8") as metrics_file:
                 metrics = json.load(metrics_file)
-            if "test" in metrics or metrics["model_type"] != "temporal" or metrics["threshold_method"] != "f1":
+            if (
+                "test" in metrics or metrics["model_type"] != "temporal"
+                or metrics["threshold_method"] != "f1"
+                or metrics.get("evaluation_unit") != "video"
+                or metrics.get("video_score_aggregation") != "max"
+            ):
                 raise ValueError(f"trial {trial} returned unexpected metrics")
             coverage = metrics["temporal_coverage"]["val"]
             if expected_coverage is None:
@@ -276,9 +273,7 @@ def run_search(args: argparse.Namespace) -> None:
                 "validation_precision": validation["precision"],
                 "validation_recall": validation["recall"],
                 "validation_specificity": validation["specificity"],
-                "validation_accuracy": (
-                    (validation["true_positive"] + validation["true_negative"]) / validation["windows"]
-                ),
+                "validation_accuracy": validation["accuracy"],
                 "threshold": validation["threshold"],
                 "trial_dir": trial_dir.name,
             }
@@ -292,17 +287,23 @@ def run_search(args: argparse.Namespace) -> None:
                 "trials_requested": requested,
                 "history_length": args.history_length,
                 "history_policy": "repeat",
+                "evaluation_unit": "video",
+                "video_score_aggregation": "max",
                 "seed": args.seed,
                 "data_fingerprint": fingerprint,
                 "validation_coverage": coverage,
-                "best": best,
+                "selection_score_formula": "100 * ((accuracy - 0.9) + (f1 - 0.87)) / 2",
+                "best": {**best, "selection_score_percent": selection_score_percent(best)},
             }
-            temporary = args.output_dir / "summary.json.tmp"
-            with temporary.open("w", encoding="utf-8") as summary_file:
-                json.dump(summary, summary_file, indent=2, allow_nan=False)
-                summary_file.write("\n")
-            temporary.replace(args.output_dir / "summary.json")
-            print(f"  validation F1={f1:.4f}; best={best['validation_f1']:.4f} (trial {best['trial']})", flush=True)
+            write_summary(args.output_dir, summary)
+            print(
+                f"  validation F1={f1:.4f}, accuracy={validation['accuracy']:.4f}, "
+                f"score={selection_score_percent(result):.4f}%; "
+                f"best F1={best['validation_f1']:.4f}, accuracy={best['validation_accuracy']:.4f}, "
+                f"score={selection_score_percent(best):.4f}% "
+                f"(trial {best['trial']})",
+                flush=True,
+            )
     if best is not None:
         print(f"Search complete. Best checkpoint: {args.output_dir / best['trial_dir'] / 'autoencoder.pt'}")
 

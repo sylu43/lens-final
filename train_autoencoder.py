@@ -1,4 +1,4 @@
-"""Train an ADL reconstruction model and score fall-detection windows."""
+"""Train an ADL reconstruction model and evaluate fall detection by video."""
 
 import argparse
 import csv
@@ -185,6 +185,35 @@ def f1_threshold(errors: np.ndarray, labels: np.ndarray) -> float:
     return best_threshold
 
 
+def video_scores(
+    errors: np.ndarray, metadata: list[dict[str, str]]
+) -> tuple[np.ndarray, np.ndarray, list[dict]]:
+    if errors.ndim != 1 or not len(errors) or len(errors) != len(metadata) or not np.isfinite(errors).all():
+        raise ValueError("video scoring requires matching non-empty metadata and finite 1-D scores")
+    videos: dict[str, dict] = {}
+    for error, row in zip(errors, metadata):
+        sequence_id = row["sequence_id"]
+        label = row["sequence_label"]
+        if not sequence_id or label not in ("0", "1"):
+            raise ValueError("video metadata contains invalid sequence information")
+        if sequence_id not in videos:
+            videos[sequence_id] = {
+                "sequence_id": sequence_id, "sequence_label": int(label),
+                "scored_windows": 0, "max_reconstruction_error": error,
+            }
+        video = videos[sequence_id]
+        if video["sequence_label"] != int(label):
+            raise ValueError(f"inconsistent sequence label in sequence {sequence_id}")
+        video["scored_windows"] += 1
+        video["max_reconstruction_error"] = max(video["max_reconstruction_error"], error)
+    rows = list(videos.values())
+    return (
+        np.asarray([row["max_reconstruction_error"] for row in rows], dtype=errors.dtype),
+        np.asarray([row["sequence_label"] for row in rows], dtype=np.int64),
+        rows,
+    )
+
+
 def evaluate(
     model: nn.Module,
     features: np.ndarray,
@@ -194,20 +223,24 @@ def evaluate(
     output_dir: Path,
     split: str,
 ) -> dict:
+    if labels.ndim != 1 or len(labels) != len(features) or len(metadata) != len(features):
+        raise ValueError("features, labels and metadata must have matching rows")
     errors = reconstruction_errors(model, features)
-    predictions = errors > threshold
-    tp = int(np.sum(predictions & (labels == 1)))
-    fp = int(np.sum(predictions & (labels == 0)))
-    fn = int(np.sum(~predictions & (labels == 1)))
-    tn = int(np.sum(~predictions & (labels == 0)))
+    scores, video_labels, videos = video_scores(errors, metadata)
+    predictions = scores > threshold
+    tp = int(np.sum(predictions & (video_labels == 1)))
+    fp = int(np.sum(predictions & (video_labels == 0)))
+    fn = int(np.sum(~predictions & (video_labels == 1)))
+    tn = int(np.sum(~predictions & (video_labels == 0)))
     metrics = {
-        "windows": len(labels),
+        "videos": len(video_labels),
+        "scored_windows": len(labels),
         "threshold": threshold,
         "true_positive": tp,
         "false_positive": fp,
         "true_negative": tn,
         "false_negative": fn,
-        "accuracy": (tp + tn) / len(labels),
+        "accuracy": (tp + tn) / len(video_labels),
         "precision": tp / (tp + fp) if tp + fp else None,
         "recall": tp / (tp + fn) if tp + fn else None,
         "f1": 2 * tp / (2 * tp + fp + fn) if 2 * tp + fp + fn else None,
@@ -216,8 +249,14 @@ def evaluate(
     with (output_dir / f"{split}_scores.csv").open("w", newline="", encoding="utf-8") as file:
         writer = csv.DictWriter(file, fieldnames=[*metadata[0], "reconstruction_error", "predicted_anomaly"])
         writer.writeheader()
-        for row, error, prediction in zip(metadata, errors, predictions):
-            writer.writerow({**row, "reconstruction_error": float(error), "predicted_anomaly": int(prediction)})
+        for row, error in zip(metadata, errors):
+            writer.writerow({**row, "reconstruction_error": float(error), "predicted_anomaly": int(error > threshold)})
+    with (output_dir / f"{split}_video_scores.csv").open("w", newline="", encoding="utf-8") as file:
+        writer = csv.DictWriter(file, fieldnames=[*videos[0], "predicted_anomaly"])
+        writer.writeheader()
+        for row, prediction in zip(videos, predictions):
+            writer.writerow({**row, "max_reconstruction_error": float(row["max_reconstruction_error"]),
+                             "predicted_anomaly": int(prediction)})
     return metrics
 
 
@@ -254,7 +293,7 @@ def main() -> None:
     if args.model == "temporal" and args.history_length < 2:
         parser.error("--history-length must be at least 2 for the temporal model")
     if args.output_dir is None:
-        args.output_dir = Path("temporal_autoencoder_v2" if args.model == "temporal" else "autoencoder_v2")
+        args.output_dir = Path("temporal_autoencoder_video" if args.model == "temporal" else "autoencoder_video")
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -332,10 +371,11 @@ def main() -> None:
     if best_state is None:
         raise RuntimeError("training did not produce a valid model")
     model.load_state_dict(best_state)
+    val_scores, val_video_labels, _ = video_scores(reconstruction_errors(model, val_x), val_meta)
     if args.threshold_method == "f1":
-        threshold = f1_threshold(reconstruction_errors(model, val_x), val_y)
+        threshold = f1_threshold(val_scores, val_video_labels)
     else:
-        threshold = float(np.quantile(reconstruction_errors(model, val_adl), args.threshold_quantile))
+        threshold = float(np.quantile(val_scores[val_video_labels == 0], args.threshold_quantile))
     args.output_dir.mkdir(parents=True, exist_ok=True)
     results = {
         "best_epoch": best_epoch,
@@ -343,6 +383,8 @@ def main() -> None:
         "threshold_method": args.threshold_method,
         "threshold_quantile": args.threshold_quantile if args.threshold_method == "quantile" else None,
         "model_type": args.model,
+        "evaluation_unit": "video",
+        "video_score_aggregation": "max",
         "validation": evaluate(model, val_x, val_y, val_meta, threshold, args.output_dir, "val"),
     }
     if args.model == "temporal":
@@ -377,6 +419,8 @@ def main() -> None:
             "threshold": threshold,
             "threshold_method": args.threshold_method,
             "threshold_quantile": args.threshold_quantile if args.threshold_method == "quantile" else None,
+            "evaluation_unit": "video",
+            "video_score_aggregation": "max",
             "seed": args.seed,
         },
         args.output_dir / "autoencoder.pt",

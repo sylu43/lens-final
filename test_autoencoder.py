@@ -14,25 +14,50 @@ from train_autoencoder import (
     load_split,
     reconstruction_errors,
     temporal_histories,
+    video_scores,
 )
 
 
 class AutoencoderTests(unittest.TestCase):
-    def test_scoring_and_metrics_use_window_labels(self):
+    def test_scoring_and_metrics_use_video_labels_and_maximum_score(self):
         model = Autoencoder(2, 1)
         for parameter in model.parameters():
             torch.nn.init.zeros_(parameter)
-        features = np.array([[0, 0], [1, 1], [2, 2]], dtype=np.float32)
-        labels = np.array([0, 1, 1])
-        metadata = [{"sequence_id": name} for name in ("adl", "fall1", "fall2")]
-        np.testing.assert_allclose(reconstruction_errors(model, features), [0, 1, 4])
+        features = np.array([[0, 0], [1, 1], [2, 2], [1, 1], [2, 2]], dtype=np.float32)
+        labels = np.array([0, 0, 0, 1, 0])
+        metadata = [
+            {"sequence_id": name, "sequence_label": label}
+            for name, label in (("adl", "0"), ("fall1", "1"), ("fall1", "1"),
+                                ("fall2", "1"), ("adl", "0"))
+        ]
+        np.testing.assert_allclose(reconstruction_errors(model, features), [0, 1, 4, 1, 4])
         with tempfile.TemporaryDirectory() as directory:
             metrics = evaluate(model, features, labels, metadata, 1.0, Path(directory), "val")
             with (Path(directory) / "val_scores.csv").open(newline="") as file:
                 scores = list(csv.DictReader(file))
+            with (Path(directory) / "val_video_scores.csv").open(newline="") as file:
+                videos = list(csv.DictReader(file))
+        self.assertEqual((metrics["videos"], metrics["scored_windows"]), (3, 5))
         self.assertEqual((metrics["true_positive"], metrics["false_negative"]), (1, 1))
-        self.assertAlmostEqual(metrics["f1"], 2 / 3)
-        self.assertEqual([row["predicted_anomaly"] for row in scores], ["0", "0", "1"])
+        self.assertEqual(metrics["false_positive"], 1)
+        self.assertEqual(metrics["f1"], 0.5)
+        self.assertEqual([row["predicted_anomaly"] for row in scores], ["0", "0", "1", "0", "1"])
+        self.assertEqual([(row["sequence_id"], row["scored_windows"], row["predicted_anomaly"])
+                          for row in videos], [("adl", "2", "1"), ("fall1", "2", "1"), ("fall2", "1", "0")])
+
+    def test_video_scores_reject_inconsistent_labels_and_preserve_score_dtype(self):
+        metadata = [{"sequence_id": "a", "sequence_label": "0"},
+                    {"sequence_id": "a", "sequence_label": "1"}]
+        with self.assertRaisesRegex(ValueError, "inconsistent sequence label"):
+            video_scores(np.array([1, 2], dtype=np.float32), metadata)
+        scores, labels, _ = video_scores(
+            np.array([0.1, 0.2, 0.3], dtype=np.float32),
+            [{"sequence_id": "a", "sequence_label": "1"}, {"sequence_id": "b", "sequence_label": "0"},
+             {"sequence_id": "a", "sequence_label": "1"}],
+        )
+        self.assertEqual(scores.dtype, np.float32)
+        np.testing.assert_array_equal(labels, [1, 0])
+        self.assertEqual(f1_threshold(scores, labels), float(np.float32(0.2)))
 
     def test_f1_threshold_handles_tied_scores_and_strict_comparison(self):
         errors = np.array([0.1, 0.3, 0.3, 0.9])
