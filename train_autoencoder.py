@@ -202,12 +202,12 @@ def sustained_score(scores: list[float], indices: list[int | None], persistence:
 
 
 def video_scores(
-    errors: np.ndarray, metadata: list[dict[str, str]], persistence: int = 1
+    errors: np.ndarray, metadata: list[dict[str, str]], persistence: int = 1, tail_windows: int = 0
 ) -> tuple[np.ndarray, np.ndarray, list[dict]]:
     if errors.ndim != 1 or not len(errors) or len(errors) != len(metadata) or not np.isfinite(errors).all():
         raise ValueError("video scoring requires matching non-empty metadata and finite 1-D scores")
-    if persistence < 1:
-        raise ValueError("persistence must be at least 1")
+    if persistence < 1 or tail_windows < 0:
+        raise ValueError("persistence must be at least 1 and tail windows non-negative")
     videos: dict[str, dict] = {}
     windows: dict[str, list[tuple[int | None, float]]] = {}
     for error, row in zip(errors, metadata):
@@ -229,9 +229,12 @@ def video_scores(
         windows[sequence_id].append((int(index) if index not in (None, "") else None, error))
     for sequence_id, video in videos.items():
         ordered = sorted(windows[sequence_id], key=lambda item: -1 if item[0] is None else item[0])
-        video["max_reconstruction_error"] = sustained_score(
-            [error for _, error in ordered], [index for index, _ in ordered], persistence
-        )
+        sequence_scores = [error for _, error in ordered]
+        score = sustained_score(sequence_scores, [index for index, _ in ordered], persistence)
+        if tail_windows:
+            # A fall stays down; a squat returns to normal, so the end of the video must stay abnormal
+            score = min(score, float(np.mean(sequence_scores[-tail_windows:])))
+        video["max_reconstruction_error"] = score
     rows = list(videos.values())
     return (
         np.asarray([row["max_reconstruction_error"] for row in rows], dtype=errors.dtype),
@@ -249,11 +252,12 @@ def evaluate(
     output_dir: Path,
     split: str,
     persistence: int = 1,
+    tail_windows: int = 0,
 ) -> dict:
     if labels.ndim != 1 or len(labels) != len(features) or len(metadata) != len(features):
         raise ValueError("features, labels and metadata must have matching rows")
     errors = reconstruction_errors(model, features)
-    scores, video_labels, videos = video_scores(errors, metadata, persistence)
+    scores, video_labels, videos = video_scores(errors, metadata, persistence, tail_windows)
     predictions = scores > threshold
     tp = int(np.sum(predictions & (video_labels == 1)))
     fp = int(np.sum(predictions & (video_labels == 0)))
@@ -314,12 +318,19 @@ def main() -> None:
         help="a video score is the highest score sustained for this many consecutive windows "
              "(1 = plain maximum)",
     )
+    parser.add_argument(
+        "--tail-windows", type=int, default=0,
+        help="also require the mean score of the last N windows of a video to exceed the "
+             "threshold, i.e. the person has not recovered (0 = off)",
+    )
     parser.add_argument("--evaluate-test", action="store_true")
     args = parser.parse_args()
     if not np.isfinite(args.learning_rate) or args.learning_rate <= 0:
         parser.error("--learning-rate must be finite and positive")
     if not 0 < args.threshold_quantile < 1:
         parser.error("--threshold-quantile must be between 0 and 1 (exclusive)")
+    if args.tail_windows < 0:
+        parser.error("--tail-windows must be non-negative")
     if args.seed < 0:
         parser.error("--seed must be non-negative")
     if args.model == "temporal" and args.history_length < 2:
@@ -404,7 +415,7 @@ def main() -> None:
         raise RuntimeError("training did not produce a valid model")
     model.load_state_dict(best_state)
     val_scores, val_video_labels, _ = video_scores(
-        reconstruction_errors(model, val_x), val_meta, args.persistence_windows
+        reconstruction_errors(model, val_x), val_meta, args.persistence_windows, args.tail_windows
     )
     if args.threshold_method == "f1":
         threshold = f1_threshold(val_scores, val_video_labels)
@@ -418,12 +429,13 @@ def main() -> None:
         "threshold_quantile": args.threshold_quantile if args.threshold_method == "quantile" else None,
         "model_type": args.model,
         "evaluation_unit": "video",
-        "video_score_aggregation": "max" if args.persistence_windows == 1 else "sustained_max",
+        "video_score_aggregation": "max" if args.persistence_windows == 1 and not args.tail_windows else "sustained_max",
         "persistence_windows": args.persistence_windows,
-        "validation": evaluate(model, val_x, val_y, val_meta, threshold, args.output_dir, "val", args.persistence_windows),
+        "tail_windows": args.tail_windows,
+        "validation": evaluate(model, val_x, val_y, val_meta, threshold, args.output_dir, "val", args.persistence_windows, args.tail_windows),
     }
     if args.model == "temporal":
-        results["train"] = evaluate(model, train_x, train_y, train_meta, threshold, args.output_dir, "train", args.persistence_windows)
+        results["train"] = evaluate(model, train_x, train_y, train_meta, threshold, args.output_dir, "train", args.persistence_windows, args.tail_windows)
     if args.evaluate_test:
         test_x, test_y, test_meta = load_split(args.data_dir, "test")
         if test_x.shape[1] != train_x.shape[1]:
@@ -438,7 +450,7 @@ def main() -> None:
             )
             coverage["test"] = temporal_coverage(test_y, test_meta, targets, target_meta)
             test_x, test_y, test_meta = histories, targets, target_meta
-        results["test"] = evaluate(model, test_x, test_y, test_meta, threshold, args.output_dir, "test", args.persistence_windows)
+        results["test"] = evaluate(model, test_x, test_y, test_meta, threshold, args.output_dir, "test", args.persistence_windows, args.tail_windows)
     if args.model == "temporal":
         results["history_policy"] = args.history_policy
         results["temporal_coverage"] = coverage
@@ -455,8 +467,9 @@ def main() -> None:
             "threshold_method": args.threshold_method,
             "threshold_quantile": args.threshold_quantile if args.threshold_method == "quantile" else None,
             "evaluation_unit": "video",
-            "video_score_aggregation": "max" if args.persistence_windows == 1 else "sustained_max",
+            "video_score_aggregation": "max" if args.persistence_windows == 1 and not args.tail_windows else "sustained_max",
             "persistence_windows": args.persistence_windows,
+            "tail_windows": args.tail_windows,
             "seed": args.seed,
         },
         args.output_dir / "autoencoder.pt",

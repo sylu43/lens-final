@@ -95,6 +95,17 @@ start every 15 frames, so `K=3` requires the anomaly to last about 90
 frames (60 + 2 x 15); choose `K` using validation videos that include squats.
 `search_temporal_autoencoder.py` still uses the plain maximum.
 
+### Require the person to stay down
+
+`--tail-windows N` additionally requires the mean score of the last `N` windows
+of a video to be abnormal: the video score is the smaller of the sustained score
+above and that tail mean. A fall ends with the person lying down, so the tail
+stays high; a squat ends with the person standing up again, so the tail drops.
+The default `0` disables it. It uses only the autoencoder scores (there are no
+pose keypoints in this repository), so it is a proxy for a lying-posture check,
+not a measurement of one. It can miss a fall where the person gets up quickly or
+a squat video that ends while still squatting; tune `N` on validation videos.
+
 ## Temporal 1D-CNN autoencoder
 
 ```sh

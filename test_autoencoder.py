@@ -69,6 +69,16 @@ class AutoencoderTests(unittest.TestCase):
         np.testing.assert_allclose(video_scores(errors, metadata, persistence=2)[0], [1, 6])
         np.testing.assert_allclose(video_scores(errors[:1], metadata[:1], persistence=5)[0], [1])
 
+    def test_tail_windows_require_the_video_to_stay_abnormal(self):
+        def rows(name, count):
+            return [{"sequence_id": name, "sequence_label": "0", "window_index": str(i)} for i in range(count)]
+
+        errors = np.array([1, 9, 9, 1, 1, 9, 9, 9], dtype=np.float32)
+        metadata = rows("squat", 5) + rows("fall", 3)
+        np.testing.assert_allclose(video_scores(errors, metadata, 2)[0], [9, 9])
+        np.testing.assert_allclose(video_scores(errors, metadata, 2, tail_windows=2)[0], [1, 9])
+        np.testing.assert_allclose(video_scores(errors, metadata, 1, tail_windows=10)[0], [4.2, 9])
+
     def test_f1_threshold_handles_tied_scores_and_strict_comparison(self):
         errors = np.array([0.1, 0.3, 0.3, 0.9])
         labels = np.array([0, 1, 0, 1])
