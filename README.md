@@ -80,6 +80,21 @@ and train-only scaling as the provided data. For new raw features, use the
 provided `feature_scaler.npz` and preprocessing configuration, preserving
 their original feature order and conventions.
 
+## Ignore brief spikes (squats, crouching)
+
+Brief, fast movements such as squatting can briefly look like a fall. By
+default a video is flagged by its single highest window score. With
+`--persistence-windows K`, a video score is instead the highest score that is
+sustained for `K` consecutive windows (the maximum over time of the minimum
+score within each `K`-window span), so a one- or two-window spike is ignored.
+Videos shorter than `K` windows use all their windows. The same rule is used to
+choose the threshold and to evaluate every split, and `metrics.json` records
+`persistence_windows` (`video_score_aggregation` becomes `sustained_max`).
+`K=1` is the original plain maximum. Each window spans 60 frames and windows
+start every 15 frames, so `K=3` requires the anomaly to last about 90
+frames (60 + 2 x 15); choose `K` using validation videos that include squats.
+`search_temporal_autoencoder.py` still uses the plain maximum.
+
 ## Temporal 1D-CNN autoencoder
 
 ```sh

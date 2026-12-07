@@ -59,6 +59,16 @@ class AutoencoderTests(unittest.TestCase):
         np.testing.assert_array_equal(labels, [1, 0])
         self.assertEqual(f1_threshold(scores, labels), float(np.float32(0.2)))
 
+    def test_persistence_ignores_short_spikes(self):
+        def rows(name, count):
+            return [{"sequence_id": name, "sequence_label": "0", "window_index": str(i)} for i in range(count)]
+
+        errors = np.array([1, 9, 1, 1, 6, 6, 9], dtype=np.float32)
+        metadata = rows("spike", 4) + rows("held", 3)
+        np.testing.assert_allclose(video_scores(errors, metadata)[0], [9, 9])
+        np.testing.assert_allclose(video_scores(errors, metadata, persistence=2)[0], [1, 6])
+        np.testing.assert_allclose(video_scores(errors[:1], metadata[:1], persistence=5)[0], [1])
+
     def test_f1_threshold_handles_tied_scores_and_strict_comparison(self):
         errors = np.array([0.1, 0.3, 0.3, 0.9])
         labels = np.array([0, 1, 0, 1])
