@@ -89,7 +89,14 @@ def data_fingerprint(data_dir: Path) -> str:
     return digest.hexdigest()
 
 
-def load_existing(output_dir: Path, history_length: int, seed: int, fingerprint: str):
+def load_existing(
+    output_dir: Path,
+    history_length: int,
+    seed: int,
+    fingerprint: str,
+    persistence_windows: int,
+    tail_windows: int,
+):
     results_path = output_dir / "results.csv"
     summary_path = output_dir / "summary.json"
     if not results_path.exists() and not summary_path.exists():
@@ -110,8 +117,15 @@ def load_existing(output_dir: Path, history_length: int, seed: int, fingerprint:
         summary = json.load(file)
     if not rows:
         raise ValueError("existing search contains no completed trials")
-    if summary.get("evaluation_unit") != "video" or summary.get("video_score_aggregation") != "max":
+    if summary.get("evaluation_unit") != "video":
         raise ValueError("existing search uses incompatible evaluation; use a new output directory for video-level results")
+    expected_aggregation = "max" if persistence_windows == 1 and not tail_windows else "sustained_max"
+    if (
+        summary.get("video_score_aggregation") != expected_aggregation
+        or summary.get("persistence_windows", 1) != persistence_windows
+        or summary.get("tail_windows", 0) != tail_windows
+    ):
+        raise ValueError("existing search uses different video scoring; use a new output directory")
     if summary["history_length"] != history_length or summary.get("history_policy") != "repeat" or summary["seed"] != seed:
         raise ValueError("existing search uses a different history length, history policy, or seed")
     stored_fingerprint = summary.get("data_fingerprint")
@@ -148,6 +162,8 @@ def main() -> None:
         help="number of new trials; omit to run until interrupted (Ctrl-C), then resume later",
     )
     parser.add_argument("--history-length", type=positive_int, default=6)
+    parser.add_argument("--persistence-windows", type=positive_int, default=1)
+    parser.add_argument("--tail-windows", type=int, default=0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--rerank-only", action="store_true", help="re-rank completed trials without training")
     parser.add_argument("--epochs-range", type=positive_int, nargs=2, metavar=("MIN", "MAX"), default=[50, 300])
@@ -164,6 +180,8 @@ def main() -> None:
             parser.error(f"--{name.replace('_', '-')}-range MIN must not exceed MAX")
     if args.history_length < 2:
         parser.error("--history-length must be at least 2")
+    if args.tail_windows < 0:
+        parser.error("--tail-windows must be non-negative")
     args.output_dir.mkdir(parents=True, exist_ok=True)
     lock_path = args.output_dir / ".search.lock"
     try:
@@ -183,11 +201,21 @@ def main() -> None:
 def run_search(args: argparse.Namespace) -> None:
     fingerprint = data_fingerprint(args.data_dir)
     rows, best, existing_summary = load_existing(
-        args.output_dir, args.history_length, args.seed, fingerprint
+        args.output_dir,
+        args.history_length,
+        args.seed,
+        fingerprint,
+        args.persistence_windows,
+        args.tail_windows,
     )
     expected_coverage = existing_summary["validation_coverage"] if existing_summary is not None else None
     if best is not None and existing_summary is not None:
         existing_summary["selection_score_formula"] = "100 * ((accuracy - 0.9) + (f1 - 0.87)) / 2"
+        existing_summary["video_score_aggregation"] = (
+            "max" if args.persistence_windows == 1 and not args.tail_windows else "sustained_max"
+        )
+        existing_summary["persistence_windows"] = args.persistence_windows
+        existing_summary["tail_windows"] = args.tail_windows
         existing_summary["best"] = {**best, "selection_score_percent": selection_score_percent(best)}
         write_summary(args.output_dir, existing_summary)
     if args.rerank_only:
@@ -232,6 +260,8 @@ def run_search(args: argparse.Namespace) -> None:
                 "--threshold-method", "f1",
                 "--history-length", str(args.history_length),
                 "--history-policy", "repeat",
+                "--persistence-windows", str(args.persistence_windows),
+                "--tail-windows", str(args.tail_windows),
                 "--seed", str(args.seed),
                 "--epochs", str(config["epochs"]),
                 "--learning-rate", str(config["learning_rate"]),
@@ -251,7 +281,11 @@ def run_search(args: argparse.Namespace) -> None:
                 "test" in metrics or metrics["model_type"] != "temporal"
                 or metrics["threshold_method"] != "f1"
                 or metrics.get("evaluation_unit") != "video"
-                or metrics.get("video_score_aggregation") != "max"
+                or metrics.get("video_score_aggregation") != (
+                    "max" if args.persistence_windows == 1 and not args.tail_windows else "sustained_max"
+                )
+                or metrics.get("persistence_windows") != args.persistence_windows
+                or metrics.get("tail_windows") != args.tail_windows
             ):
                 raise ValueError(f"trial {trial} returned unexpected metrics")
             coverage = metrics["temporal_coverage"]["val"]
@@ -288,7 +322,11 @@ def run_search(args: argparse.Namespace) -> None:
                 "history_length": args.history_length,
                 "history_policy": "repeat",
                 "evaluation_unit": "video",
-                "video_score_aggregation": "max",
+                "video_score_aggregation": (
+                    "max" if args.persistence_windows == 1 and not args.tail_windows else "sustained_max"
+                ),
+                "persistence_windows": args.persistence_windows,
+                "tail_windows": args.tail_windows,
                 "seed": args.seed,
                 "data_fingerprint": fingerprint,
                 "validation_coverage": coverage,

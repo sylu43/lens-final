@@ -50,6 +50,7 @@ class SearchTests(unittest.TestCase):
                     sys.executable, str(project / "search_temporal_autoencoder.py"),
                     "--data-dir", str(project / "Autoencoder_Training_Data"),
                     "--output-dir", str(output), "--trials", "1", "--epochs-range", "1", "1",
+                    "--persistence-windows", "2", "--tail-windows", "3",
                     "--learning-rate-range", "0.001", "0.001", "--batch-size-range", "32", "32",
                     "--latent-dim-range", "16", "16", "--patience-range", "2", "2",
                 ],
@@ -67,6 +68,12 @@ class SearchTests(unittest.TestCase):
             self.assertAlmostEqual(summary["best"]["selection_score_percent"], 100 * ((expected - 0.9) + (metrics["f1"] - 0.87)) / 2)
             self.assertIn(f"score={summary['best']['selection_score_percent']:.4f}%", process.stdout)
             self.assertEqual(summary["evaluation_unit"], "video")
+            self.assertEqual(summary["video_score_aggregation"], "sustained_max")
+            self.assertEqual(summary["persistence_windows"], 2)
+            self.assertEqual(summary["tail_windows"], 3)
+            trial_metrics = json.loads((output / "trial_001" / "metrics.json").read_text())
+            self.assertEqual(trial_metrics["persistence_windows"], 2)
+            self.assertEqual(trial_metrics["tail_windows"], 3)
             with (output / "trial_001" / "val_video_scores.csv").open(newline="") as file:
                 videos = list(csv.DictReader(file))
             self.assertEqual(len(videos), 21)
@@ -134,6 +141,11 @@ class SearchTests(unittest.TestCase):
             subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
             first = json.loads((output / "summary.json").read_text())
             original_checkpoint = (output / "trial_001" / "autoencoder.pt").read_bytes()
+            mismatch = subprocess.run(
+                command + ["--persistence-windows", "2"], capture_output=True, text=True
+            )
+            self.assertNotEqual(mismatch.returncode, 0)
+            self.assertIn("different video scoring", mismatch.stderr)
             (output / "trial_002").mkdir()
             (output / "trial_002" / "training.log").write_text("interrupted")
             subprocess.run(command, check=True, stdout=subprocess.DEVNULL)

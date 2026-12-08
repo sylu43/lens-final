@@ -93,7 +93,7 @@ choose the threshold and to evaluate every split, and `metrics.json` records
 `K=1` is the original plain maximum. Each window spans 60 frames and windows
 start every 15 frames, so `K=3` requires the anomaly to last about 90
 frames (60 + 2 x 15); choose `K` using validation videos that include squats.
-`search_temporal_autoencoder.py` still uses the plain maximum.
+The temporal search accepts the same setting through `--persistence-windows`.
 
 ### Require the person to stay down
 
@@ -105,6 +105,15 @@ The default `0` disables it. It uses only the autoencoder scores (there are no
 pose keypoints in this repository), so it is a proxy for a lying-posture check,
 not a measurement of one. It can miss a fall where the person gets up quickly or
 a squat video that ends while still squatting; tune `N` on validation videos.
+The temporal search accepts this setting through `--tail-windows`. For example:
+
+```sh
+python search_temporal_autoencoder.py --persistence-windows 3 --tail-windows 2 \
+  --output-dir temporal_search_persistent
+```
+
+Use a new output directory when changing either scoring option; a search can
+only resume with the same video-scoring settings.
 
 ## Temporal 1D-CNN autoencoder
 
